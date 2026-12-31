@@ -6,6 +6,7 @@
   python fastdict.py query words.idx                     # 逐行输入，复用索引
 
 每行 key 或 key<TAB>value。默认 UTF-8，其他编码可用 --encoding 指定。
+--skip-invalid 跳过无法解码的整行，并在结束时报告数量。
 默认区分大小写，--fold 可忽略大小写。
 可选加速：python -m pip install numpy rapidfuzz
 """
@@ -169,9 +170,12 @@ def _pack_postings(tmp, output, count, progress=None):
 
 def build(path: str | Path, lines: Iterable[str], *, max_edits: int = 2,
           width: int = 9, fold: bool = False, replace: bool = False,
+          skip_invalid: bool = False,
           progress: Callable[[str, int, int | None], None] | None = None) -> int:
     """Return indexed row count. Optional callback receives ('index', rows, None)
     and ('pack', postings_written, total_postings). No pre-scan is needed.
+    skip_invalid skips Python strings that cannot be encoded as UTF-8.
+    For source decoding errors use read_words(..., skip_invalid=True).
     """
     _check_platform()
     if (not isinstance(max_edits, int) or max_edits not in (1, 2) or
@@ -203,12 +207,17 @@ def build(path: str | Path, lines: Iterable[str], *, max_edits: int = 2,
                 line = line.rstrip('\r\n')
                 if not line:
                     continue
+                try:
+                    raw = line.encode()
+                except UnicodeEncodeError:
+                    if skip_invalid:
+                        continue
+                    raise
                 key = line.partition('\t')[0]
                 if not key:
                     raise ValueError(f'第 {line_no} 行的键为空')
                 if n > _ID:
                     raise OverflowError('单个索引最多支持 2**32 条记录')
-                raw = line.encode()
                 offsets.write(struct.pack('<Q', pos))
                 out.write(_SIZE.pack(len(key.encode())))
                 out.write(raw)
@@ -383,15 +392,50 @@ def _decode_error(source, exc, end=None):
     return ValueError(
         f'{source} 无法按 {exc.encoding} 解码{offset}（0x{bad}）。'
         '请核对源文件的编码，例如西欧 Windows 词表用 --encoding cp1252，'
-        '简体中文 GBK 词表用 --encoding gb18030。'
+        '简体中文 GBK 词表用 --encoding gb18030。也可用 --skip-invalid 跳过坏行。'
     )
 
 
+# A lone surrogate is not a Unicode scalar. Unlike U+FFFD, it cannot collide
+# with a valid character in a UTF-8/16/32 text file. Let the text decoder do
+# newline handling so multibyte encodings and split input buffers still work.
+_BAD_BYTE = '\udc00'
+
+
+def _mark_bad_byte(exc):
+    if not isinstance(exc, UnicodeDecodeError):
+        raise exc
+    return _BAD_BYTE, exc.end
+
+
+def _errors(skip_invalid):
+    if not skip_invalid:
+        return 'strict'
+    codecs.register_error('fastdict_bad_byte', _mark_bad_byte)
+    return 'fastdict_bad_byte'
+
+
+class _ValidRows:
+    def __init__(self, lines, *, keep_numbers=False):
+        self.lines = lines
+        self.keep_numbers = keep_numbers
+        self.skipped = 0
+
+    def __iter__(self):
+        for line in self.lines:
+            if _BAD_BYTE in line:
+                self.skipped += 1
+                if self.keep_numbers:
+                    yield ''  # build ignores blank rows but keeps source line numbers.
+            else:
+                yield line
+
+
 @contextmanager
-def _word_stream(path, encoding):
+def _word_stream(path, encoding, skip_invalid=False):
     with open(path, 'rb') as raw:
         codec = _input_encoding(encoding, raw.peek(4)[:4])
-        with io.TextIOWrapper(raw, encoding=codec, errors='strict') as src:
+        with io.TextIOWrapper(raw, encoding=codec, errors=_errors(skip_invalid)) as src:
             try:
                 yield src
             except UnicodeDecodeError as exc:
@@ -399,10 +443,11 @@ def _word_stream(path, encoding):
                 raise _decode_error(path, exc, raw.tell()) from exc
 
 
-def read_words(path: str | Path, encoding: str | None = None) -> Iterable[str]:
-    """Stream decoded rows for build(). A failed decode never drops a key."""
-    with _word_stream(path, encoding) as src:
-        yield from src
+def read_words(path: str | Path, encoding: str | None = None, *,
+               skip_invalid: bool = False) -> Iterable[str]:
+    """Stream decoded rows. Optionally skip whole rows with decoding errors."""
+    with _word_stream(path, encoding, skip_invalid) as src:
+        yield from (_ValidRows(src) if skip_invalid else src)
 
 
 class _BuildProgress:
@@ -490,31 +535,46 @@ def main():
     q.add_argument('-e', '--encoding', help='从标准输入读取查询词时使用的编码')
     q.add_argument('-k', '--max-edits', type=int, choices=(0, 1, 2))
     q.add_argument('-n', '--limit', type=int, default=10)
+    for cmd in (b, q):
+        cmd.add_argument('--skip-invalid', action='store_true',
+                         help='跳过无法解码的整行，结束时报告跳过的行数')
     args = parser.parse_args()
     try:
         if args.command == 'build':
             if args.source.resolve() == args.index.resolve():
                 parser.error('词表与索引不能是同一个文件')
-            with _word_stream(args.source, args.encoding) as src:
+            with _word_stream(args.source, args.encoding, args.skip_invalid) as src:
                 progress = None if args.quiet else _BuildProgress(src)
+                rows = _ValidRows(src, keep_numbers=True) if args.skip_invalid else src
                 success = False
                 try:
-                    count = build(args.index, src, max_edits=args.max_edits,
+                    count = build(args.index, rows, max_edits=args.max_edits,
                                   width=args.width, fold=args.fold, replace=args.replace,
                                   progress=progress)
                     success = True
                 finally:
                     if progress is not None:
                         progress.finish(success)
-            print(f'{count:,} 条，索引 {args.index.stat().st_size / 2**20:.2f} MiB')
+            skipped = f'，跳过 {rows.skipped:,} 行' if args.skip_invalid else ''
+            print(f'{count:,} 条，索引 {args.index.stat().st_size / 2**20:.2f} MiB{skipped}')
         else:
-            if not args.words and (args.encoding or not sys.stdin.isatty()):
-                sys.stdin.reconfigure(encoding=_input_encoding(args.encoding), errors='strict')
+            words = args.words
+            if not words:
+                if args.encoding or not sys.stdin.isatty():
+                    sys.stdin.reconfigure(encoding=_input_encoding(args.encoding),
+                                          errors=_errors(args.skip_invalid))
+                elif args.skip_invalid:
+                    sys.stdin.reconfigure(errors=_errors(True))
+                words = _query_lines(sys.stdin)
+                if args.skip_invalid:
+                    words = _ValidRows(words)
             with FastDict(args.index) as db:
-                for word in args.words or _query_lines(sys.stdin):
+                for word in words:
                     found = db.find(word, args.max_edits, args.limit)
                     print(json.dumps({'query': word, 'hits': [h._asdict() for h in found]},
                                      ensure_ascii=False), flush=True)
+            if args.skip_invalid and not args.words:
+                print(f'跳过 {words.skipped:,} 行', file=sys.stderr)
     except (OSError, ValueError, RuntimeError, OverflowError) as exc:
         parser.error(str(exc))
 

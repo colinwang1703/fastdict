@@ -8,7 +8,7 @@ import subprocess
 import sys
 import unittest
 
-from fastdict import FastDict, build
+from fastdict import FastDict, build, read_words
 
 
 def osa(a, b):
@@ -96,6 +96,19 @@ class TestFastDict(unittest.TestCase):
                     counts = [done for name, done, _ in events if name == stage]
                     self.assertEqual(counts, sorted(counts))
 
+    def test_skip_invalid_api(self):
+        with TemporaryDirectory() as tmp:
+            src, idx = Path(tmp) / "words.tsv", Path(tmp) / "words.idx"
+            src.write_bytes("甲\nbad\t\udc00\n乙\n".encode("utf-16", "surrogatepass"))
+            self.assertEqual(list(read_words(src, skip_invalid=True)), ["甲\n", "乙\n"])
+            rows = ["good", "broken\t\ud800", "ok"]
+            with self.assertRaises(UnicodeEncodeError):
+                build(idx, rows)
+            self.assertEqual(build(idx, rows, skip_invalid=True), 2)
+            with FastDict(idx) as db:
+                self.assertIsNone(db.exact("broken"))
+                self.assertIsNotNone(db.exact("ok"))
+
     def test_rebuild_and_values(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "test.idx"
@@ -161,6 +174,35 @@ class TestCLI(unittest.TestCase):
                     piped = self.cli("query", idx, "-k", "0", *flags,
                                      data=(key + "\n").encode(codec))
                     self.assertEqual(piped.stdout, result.stdout, piped.stderr)
+
+    def test_skip_invalid_rows(self):
+        with TemporaryDirectory() as tmp:
+            src, idx = Path(tmp) / "words.tsv", Path(tmp) / "words.idx"
+            # Put a broken sequence across the 8 KiB decoder boundary.
+            prefix = b"before\r\nbad-value\t".ljust(8191, b"x")
+            src.write_bytes(prefix + b"\xf1x\xff\r\nbad\x80key\n" +
+                            "valid\ufffd\t\ufffd\nafter".encode())
+            result = self.cli("build", src, idx, "--skip-invalid", "--quiet")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("跳过 2", result.stdout + result.stderr)
+            with FastDict(idx) as db:
+                self.assertEqual(len(db), 3)
+                self.assertIsNotNone(db.exact("before"))
+                self.assertEqual(db.exact("valid\ufffd").value, "\ufffd")
+                self.assertIsNotNone(db.exact("after"))
+
+            piped = self.cli("query", idx, "--skip-invalid", "-k", "0",
+                             data=b"before\nbroken\xff\nafter\n")
+            self.assertEqual(piped.returncode, 0, piped.stderr)
+            self.assertIn("跳过 1", piped.stderr)
+            self.assertEqual([json.loads(line)["query"] for line in piped.stdout.splitlines()],
+                             ["before", "after"])
+            src.write_bytes(b"bad\xff\n\n\tno-key\n")
+            fmt = self.cli("build", src, idx, "--replace", "--skip-invalid")
+            self.assertNotEqual(fmt.returncode, 0)
+            self.assertIn("第 3 行", fmt.stderr)
+            with FastDict(idx) as db:
+                self.assertEqual(len(db), 3)
 
     def test_invalid_utf8(self):
         with TemporaryDirectory() as tmp:

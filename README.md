@@ -50,6 +50,19 @@ python fastdict.py build chinese.tsv chinese.idx --encoding gb18030
 
 建库完成后，索引与原文件编码无关。只有在从非 UTF-8 标准输入批量读取查询词时，才需要在查询命令中加 `--encoding`。例如 `python fastdict.py query words.idx --encoding cp1252 < queries.txt`。Python 接口可以直接用 `build("words.idx", read_words("words.txt", encoding="cp1252"))`，两个函数都从 `fastdict` 导入。
 
+### 跳过无法解码的行
+
+若词表只含少量损坏的行，可用 `--skip-invalid` 继续建库。该选项可与 `--encoding`、`--quiet` 一起使用。
+
+```sh
+python fastdict.py build words.txt words.idx --skip-invalid
+python fastdict.py query words.idx --skip-invalid < queries.txt
+```
+
+键或值中只要有字节无法解码，整行就会跳过。同一行有多处错误也只计一次。正常编码的字符（包括 `�`）原样保留。建库摘要显示跳过的行数，批量查询则把数量写到标准错误流，标准输出仅含有效查询的 JSON。空键等格式错误仍会报错。若跳过的行很多，先检查词表编码。
+
+Python 中用 `build("words.idx", read_words("words.txt", skip_invalid=True))` 跳过文件解码失败的行。若输入已经是 Python 字符串迭代器，可用 `build("words.idx", rows, skip_invalid=True)` 跳过无法编码为 UTF-8 的字符串。
+
 | 参数 | 用法 |
 | --- | --- |
 | 建库 `-k 1` | 仅容许一处错误，节省空间。默认建到两处 |
@@ -57,6 +70,7 @@ python fastdict.py build chinese.tsv chinese.idx --encoding gb18030
 | 建库 `--width 9` | 控制候选索引的键长度。长键取前 5 和后 4 个字符。首尾重复度高时可试 12 或更长，索引也会变大 |
 | 建库 `--replace` | 重建并替换旧索引。若未指定，已有文件不会被覆盖 |
 | 建库 `-q` 或 `--quiet` | 隐藏进度，保留摘要和错误信息 |
+| 建库、标准输入查询 `--skip-invalid` | 跳过解码失败的整行并统计数量。默认遇错停止 |
 | 查询 `-k 0`、`-k 1`、`-k 2` | 精确、至多一处、至多两处。默认用建库时的上限 |
 | 查询 `-n 5` | 最多返回 5 项，默认 10。只取最优一项用 `-n 1`，命中精确键就停止 |
 
