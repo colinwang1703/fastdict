@@ -1,10 +1,10 @@
 # FastDict · 大词典查词与拼写纠错
 
-适合重复查询很少改动的字符串键。常用的输入是 UTF-8 词表、带释义的 TSV，或现有 Python 字典的键。支持中文、英文、数字和混合字符。Python 3.10 以上，64 位小端系统。
+适合重复查询很少改动的字符串键。输入可以是 UTF-8 词表、带释义的 TSV，或现有 Python 字典的键。支持中文、英文和混合 Unicode 文本。需要 Python 3.10 以上和 64 位小端系统。建库可选 C++17 多线程加速，查询只需 Python。两种建库方式共用原有索引格式。
 
 ## 一分钟试用
 
-进入项目目录后即可运行，标准库就够用。大词典建议安装 NumPy 加速建索引，并用 RapidFuzz 加速候选校验。
+进入项目目录后即可运行，标准库就够用。可选安装 NumPy 加速 Python 版排序，或安装 RapidFuzz 加速查询时的距离校验。
 
 ```sh
 python -m pip install numpy rapidfuzz
@@ -26,6 +26,26 @@ python fastdict.py query demo.idx -n 5
 ```
 
 逐行输入，回车即查。也可以在支持输入重定向的终端使用 `python fastdict.py query demo.idx < queries.txt`。退出时发送 EOF。
+
+## C++ 多线程建库
+
+在含有 `pyproject.toml` 的项目目录中，使用运行程序的同一个 Python 环境安装。建议在虚拟环境中操作。需要 CPython 的开发头文件和支持 C++17 的编译器。Linux 可用 GCC 或 Clang，macOS 可用 Xcode 命令行工具，Windows 可用 Visual Studio 的 C++ 桌面开发工具。扩展无需 NumPy 或第三方 C++ 库。
+
+```sh
+python -m pip install .
+python fastdict.py build sample.tsv native.idx --backend cpp --threads 4
+python fastdict.py query native.idx 苯酸 -n 1
+```
+
+安装后，原有 `build(path, lines)` 和命令行都会自动优先使用扩展。还可直接运行 `fastdict build`。更新 C++ 源码后需重新安装。若要在源码目录内编译，可在装有 setuptools 的环境中执行 `python setup.py build_ext --inplace`。没有编译器时，跳过安装，直接运行 `python fastdict.py` 即可。已建好的索引无需重建。
+
+```python
+from fastdict import build, read_words
+
+build("words.idx", read_words("words.txt"), backend="cpp", threads=4)
+```
+
+Python 在调用线程依次解码、分配行号、执行可选的大小写折叠和 NFC 规范化。C++ 在释放 GIL 后按 Unicode 码点生成删除组合，并行排序各分片。批次始终按输入顺序写入，所以同距离词条的顺序保持不变。进度回调也在调用线程执行。若工作线程失败，本次构建会中止，已存在的索引保持原样。
 
 ## 建库进度
 
@@ -65,6 +85,8 @@ Python 中用 `build("words.idx", read_words("words.txt", skip_invalid=True))` �
 
 | 参数 | 用法 |
 | --- | --- |
+| 建库 `--backend auto` | 默认优先 C++，无法导入扩展时用 Python。`cpp` 强制启用扩展，缺失时明确报错。`python` 强制使用原有 Python 实现 |
+| 建库 `-j 4` 或 `--threads 4` | C++ 工作线程上限。0 自动选择，最多 8 个。1 为串行，手动可选 1–64。Python 后端始终串行 |
 | 建库 `-k 1` | 仅容许一处错误，节省空间。默认建到两处 |
 | 建库 `--fold` | 用 Unicode casefold 和 NFC 忽略大小写与部分编码差异。默认保留原样，例如 CO、Co 分开处理 |
 | 建库 `--width 9` | 控制候选索引的键长度。长键取前 5 和后 4 个字符。首尾重复度高时可试 12 或更长，索引也会变大 |
@@ -115,26 +137,42 @@ with FastDict("keys.idx") as db:
 
 同一处替换可以通过两边各删一个字符消去。例如 `cat` 和 `cut` 都会得到 `ct`。索引预存这类删除结果的哈希和行号，查询时查共同删法，再用完整键校验距离。哈希碰撞只会带来额外校验。长键只在生成候选时缩短。精确匹配使用完整键的独立标记。
 
-索引只有一个文件，通过 mmap 只读映射，打开时无需把所有词转成 Python 对象。建库时按哈希分成 128 份，逐份排序。内存用量与最大分片有关，目录需支持临时文件与硬链接（默认发布方式）。键变动后需要重建，建议为建库和临时文件预留约两倍索引大小的空闲空间。单个索引最多容纳 2³² 条记录。
+索引只有一个文件，通过 mmap 只读映射，打开时无需把所有词转成 Python 对象。建库时按哈希分成 128 份。C++ 后端根据最大分片的大小和约 128 MiB 的排序工作区预算控制并发，至少处理一份。进程总内存还包括缓冲区、Python 对象等，超大分片本身也可能超过这项预算。内存紧张时可用 `-j 1`。目录需支持临时文件与硬链接（默认发布方式）。键变动后需要重建，建议为建库和临时文件预留约两倍索引大小的空闲空间。单个索引最多容纳 2³² 条记录。
 
 每个键生成的删除组合数随 width 的平方增长（两处容错）。查询性能取决于候选数和缓存。大量极短词、重复键或固定首尾的长编号可能让许多键共用相同特征，最坏情况会校验整个词典。候选去重集合也会占用相应内存。需要用自己的词表和查询分布评估。
 
 ## 复核与测速
 
 ```sh
-python -m unittest -v verify_test
-python -S -m unittest -v verify_test
-python benchmark.py
+python -m unittest -v verify_test test_native
+python benchmark.py --backend python --build-only --repeat 3
+python benchmark.py --backend cpp -j 1 --build-only --repeat 3
+python benchmark.py --backend cpp -j 4 --build-only --repeat 3
 python benchmark.py -k 1
 python -m pip install cmudict
 python benchmark.py --cmu
 ```
 
-测试将索引结果与独立编写的完整距离矩阵比较，覆盖中英文、交换、长键截断边界、空查询、Unicode 折叠、重复键与重建失败。加 `-S` 可在常规 Python 环境中测试不加载第三方包的路径。
+测试将索引结果与独立编写的完整距离矩阵比较。原生测试逐字节比较 Python 和 C++ 写出的索引，覆盖补充平面字符、组合字符、嵌入的 NUL、长键截断、重复键、并行批次顺序、编码错误与构建失败。没有编译扩展时会跳过原生测试，仍会验证 Python 回退路径。
 
-基准脚本会在临时目录建库，结束时自动删除。默认生成 100 万条键，每条含 6 个随机小写字母和 6 位十进制序号。可用 `--size 100000` 缩小规模。另一个数据集取自 cmudict，词条去重，查询从长度至少为 2 的词中抽样。各组预热 100 次后测 2,000 次，模糊查询随机替换 1 或 2 个不同位置，按相同的容错上限取前 5 项。计时包含 Python 方法调用及返回结果，不含进程启动、开库或打印。
+基准脚本会在临时目录生成词表后再计时，建库用时包含读取和写出，不含生成测试数据。结束后自动清理。默认生成 100 万条键，每条含 6 个随机小写字母和 6 位十进制序号。可用 `--size 100000` 缩小规模。另一个数据集取自 cmudict，词条去重，查询从长度至少为 2 的词中抽样。各组预热 100 次后测 2,000 次，模糊查询随机替换 1 或 2 个不同位置，按相同的容错上限取前 5 项。查询计时包含 Python 方法调用及返回结果，不含进程启动、开库或打印。
 
-下表是一次 Linux x86-64 运行结果。处理器为 AMD EPYC 9V74，Python 3.12.16，NumPy 2.3.5，RapidFuzz 4.0.1，cmudict 1.1.3。查询栏为中位数和 P95，单位微秒。合成数据的建库时间含生成键，CMU 的建库时间不含加载词表。
+### 建库实测
+
+在 Linux x86-64、AMD EPYC 9V74、CPython 3.12.16 和 GCC 14.2 上，读取同一份 100 万条合成 ASCII 键的 UTF-8 词表。使用默认两处容错和宽度 9，每种配置测三次，取建库时间中位数。Python 版使用 NumPy 2.3.5 排序。各次生成的 384.02 MiB 索引均与升级前的原版逐字节一致。
+
+| 建库方式 | 中位耗时 | 相对 Python 加速比 |
+| --- | ---: | ---: |
+| Python | 24.987 s | 1.0× |
+| C++ 单线程 | 3.043 s | 8.2× |
+| C++ 四线程 | 1.733 s | 14.4× |
+| C++ 八线程 | 1.637 s | 15.3× |
+
+另用 10 万条含汉字、组合字符和 emoji 的 TSV 开启 `--fold` 验证，Python 和 C++ 的单线程、四线程、八线程索引也逐字节相同。实测速率受磁盘、可用内存、键长、字符分布和 CPU 影响。以上加速比只针对建库。
+
+### 历史查询基准
+
+下表是引入 C++ 前的 Python 版结果。Linux x86-64，AMD EPYC 9V74，Python 3.12.16，NumPy 2.3.5，RapidFuzz 4.0.1，cmudict 1.1.3。查询栏为中位数和 P95，单位微秒。旧版合成数据的建库时间含生成键，CMU 的建库时间不含加载词表。
 
 | 数据及容错上限 | 索引大小 | 建库耗时 | 精确 | 一处 | 两处 |
 | --- | ---: | ---: | ---: | ---: | ---: |

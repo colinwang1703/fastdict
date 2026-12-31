@@ -7,7 +7,7 @@ import string
 import tempfile
 from time import perf_counter, perf_counter_ns
 
-from fastdict import FastDict, build, _distance
+from fastdict import FastDict, build, read_words, _distance, _select_backend
 
 
 def synthetic(n):
@@ -60,9 +60,17 @@ def main():
     p.add_argument('--cmu', action='store_true', help='needs pip install cmudict')
     p.add_argument('--size', type=int, default=1_000_000)
     p.add_argument('--queries', type=int, default=2000)
+    p.add_argument('--backend', choices=('auto', 'cpp', 'python'), default='auto')
+    p.add_argument('-j', '--threads', type=int, default=0)
+    p.add_argument('--repeat', type=int, default=1, help='number of timed builds')
+    p.add_argument('--build-only', action='store_true', help='skip query timings')
     p.add_argument('--width', type=int, default=9)
     p.add_argument('-k', type=int, choices=(1, 2), default=2)
     cfg = p.parse_args()
+    if cfg.size < 1 or cfg.repeat < 1 or (not cfg.build_only and cfg.queries < 2):
+        p.error('size and repeat must be positive, queries must be at least 2')
+    native, threads = _select_backend(cfg.backend, cfg.threads)
+    print('build engine:', 'cpp' if native else 'python', 'workers:', threads)
     if cfg.cmu:
         import cmudict
         lines = sorted(set(cmudict.words()))
@@ -78,10 +86,21 @@ def main():
         lines = stream()
     with tempfile.TemporaryDirectory() as tmp:
         idx = Path(tmp) / 'words.idx'
-        t0 = perf_counter()
-        build(idx, lines, width=cfg.width, max_edits=cfg.k)
-        print(f'build {perf_counter() - t0:.2f} s', flush=True)
-        run(idx, sample, cfg.queries)
+        src = Path(tmp) / 'words.txt'
+        with src.open('w', encoding='utf-8', newline='\n') as f:
+            for word in lines:
+                f.write(word + '\n')
+        times = []
+        for _ in range(cfg.repeat):
+            idx.unlink(missing_ok=True)
+            t0 = perf_counter()
+            n = build(idx, read_words(src), width=cfg.width, max_edits=cfg.k,
+                      backend=cfg.backend, threads=cfg.threads)
+            times.append(perf_counter() - t0)
+            print(f'build {n:,} keys in {times[-1]:.3f} s', flush=True)
+        print(f'build median {statistics.median(times):.3f} s')
+        if not cfg.build_only:
+            run(idx, sample, cfg.queries)
 
 
 if __name__ == '__main__':

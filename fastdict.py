@@ -8,7 +8,7 @@
 每行 key 或 key<TAB>value。默认 UTF-8，其他编码可用 --encoding 指定。
 --skip-invalid 跳过无法解码的整行，并在结束时报告数量。
 默认区分大小写，--fold 可忽略大小写。
-可选加速：python -m pip install numpy rapidfuzz
+可选 C++ 建库加速：在项目目录运行 python -m pip install .
 """
 from __future__ import annotations
 
@@ -113,69 +113,207 @@ def _deletions(word, width, k):
                     yield one[:j] + one[j + 1:], 2
 
 
-def _pack_postings(tmp, output, count, progress=None):
-    """Partition by high hash bits, sorting just one shard at a time."""
+def _select_backend(backend, threads):
+    if backend not in ('auto', 'python', 'cpp'):
+        raise ValueError("backend 必须是 'auto'、'python' 或 'cpp'")
+    if type(threads) is not int or not 0 <= threads <= 64:
+        raise ValueError('threads 必须是 0（自动）或 1 到 64 的整数')
+    if backend == 'python':
+        return None, 1
+    try:
+        import _fastdict_native as native
+    except ImportError as exc:
+        if backend == 'cpp':
+            raise RuntimeError('C++ 模块不可用，请在项目目录运行 python -m pip install . '
+                               f'或使用 --backend python（{exc}）') from exc
+        return None, 1
+    if not threads:
+        cpu_count = getattr(os, 'process_cpu_count', os.cpu_count)
+        threads = min(8, cpu_count() or 1)
+    return native, threads
+
+
+def _ordered_jobs(func, jobs, workers):
+    """Bound outstanding work even with an unbounded input iterator.
+    Input order is essential: native radix sort relies on increasing row IDs.
+    """
+    if workers == 1:
+        for args in jobs:
+            yield func(*args)
+        return
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+    pending = deque()
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='fastdict') as pool:
+        for args in jobs:
+            pending.append(pool.submit(func, *args))
+            if len(pending) >= workers:
+                yield pending.popleft().result()
+        while pending:
+            yield pending.popleft().result()
+
+
+def _batches(words, width, k):
+    # Bound postings per batch, including the width=64, k=2 worst case.
+    postings = 2 + width + (width * (width - 1) // 2 if k == 2 else 0)
+    limit = min(8192, (2 << 20) // (postings * 8))
+    batch = []
+    first = chars = 0
+    for word in words:
+        batch.append(word)
+        chars += len(word)
+        if len(batch) >= limit or chars >= 512 * 1024:
+            yield tuple(batch), first, width, k
+            first += len(batch)
+            batch = []
+            chars = 0
+    if batch:
+        yield tuple(batch), first, width, k
+
+
+def _python_generate(keys, first, width, k):
+    parts = [array('Q') for _ in range(_SHARDS)]
+    for row, word in enumerate(keys, first):
+        # High 30 bits: hash. Next 2: deletion count (3 = exact).
+        # Low 32 bits: original row ID.
+        codes = {(crc32(s.encode()) & _MASK) | e for s, e in _deletions(word, width, k)}
+        codes.add((crc32(word.encode()) & _MASK) | 3)
+        for code in codes:
+            parts[code >> (32 - _SHARD_BITS)].append((code << 32) | row)
+    return tuple(buf.tobytes() for buf in parts)
+
+
+def _write_shards(tmp, words, width, k, native, workers):
+    generate = native.generate if native else _python_generate
+    buffers = [bytearray() for _ in range(_SHARDS)]
+    sizes = [0] * _SHARDS
+
+    def flush(i, buf):
+        with (tmp / str(i)).open('ab') as part:
+            part.write(buf)
+        buf.clear()
+
+    for parts in _ordered_jobs(generate, _batches(words, width, k), workers):
+        for i, data in enumerate(parts):
+            if data:
+                sizes[i] += len(data)
+                buffers[i].extend(data)
+                if len(buffers[i]) >= 64 * 1024:
+                    flush(i, buffers[i])
+    for i, buf in enumerate(buffers):
+        if buf:
+            flush(i, buf)
+    return sizes
+
+
+def _pack_postings(tmp, output, sizes, progress, native, workers):
+    count = sum(sizes) // 8
     if progress is not None and count:
         progress('pack', 0, count)
     np = None
-    if count >= 250_000:
+    if not native and count >= 250_000:
         try:
             import numpy as np
         except ImportError:
             pass
-    # A directory lookup usually leaves about 8..16 postings to binary-search.
     bits = min(30, max(_SHARD_BITS, count.bit_length() - 4))
     shift = 64 - bits
     per_shard = 1 << (bits - _SHARD_BITS)
-    base = 0
+    # Native sort needs the input, output and one temporary array. Cap
+    # concurrent work for large files, always allowing at least one shard.
+    workspace = 3 * max(sizes) + per_shard * 8
+    workers = 1 if count < 32_768 else min(workers, max(1, (128 << 20) // workspace))
+
+    def pack_one(shard, base):
+        part = tmp / str(shard)
+        size = sizes[shard]
+        if not size:
+            return b'', array('Q', [base]) * per_shard
+        if native:
+            return native.pack(part.read_bytes(), bits, shard, base)
+        first = shard * per_shard
+        if np is not None:
+            rows = np.fromfile(part, dtype=np.uint64)
+            rows.sort()
+            starts = np.arange(first, first + per_shard, dtype=np.uint64) << shift
+            offsets = rows.searchsorted(starts).astype(np.uint64) + base
+        else:
+            rows = array('Q')
+            with part.open('rb') as f:
+                rows.fromfile(f, size // 8)
+            rows = array('Q', sorted(rows))
+            offsets = array('Q', (base + bisect_left(rows, n << shift)
+                                  for n in range(first, first + per_shard)))
+        return rows, offsets
+
+    def jobs():
+        base = 0
+        for shard, size in enumerate(sizes):
+            yield shard, base
+            base += size // 8
+
+    written = 0
     with (tmp / 'directory').open('wb') as directory:
-        for shard in range(_SHARDS):
-            part = tmp / str(shard)
-            if not part.exists():
-                (array('Q', [base]) * per_shard).tofile(directory)
-                continue
-            first = shard * per_shard
-            if np is not None:
-                rows = np.fromfile(part, dtype=np.uint64)
-                rows.sort()
-                starts = np.arange(first, first + per_shard, dtype=np.uint64) << shift
-                offsets = rows.searchsorted(starts).astype(np.uint64) + base
-                directory.write(offsets)
-                output.write(rows)
-                base += len(rows)
-                del rows
-            else:
-                rows = array('Q')
-                with part.open('rb') as f:
-                    rows.fromfile(f, part.stat().st_size // 8)
-                rows = array('Q', sorted(rows))
-                offsets = array('Q', (base + bisect_left(rows, n << shift)
-                                      for n in range(first, first + per_shard)))
-                offsets.tofile(directory)
-                rows.tofile(output)
-                base += len(rows)
-                del rows
-            part.unlink()
-            if progress is not None and base < count:
-                progress('pack', base, count)
-        directory.write(struct.pack('<Q', base))
-    if base != count:
-        raise OSError('索引写入不完整')
+        for shard, (rows, offsets) in enumerate(_ordered_jobs(pack_one, jobs(), workers)):
+            if (output.write(rows) != sizes[shard] or
+                    directory.write(offsets) != per_shard * 8):
+                raise OSError('索引写入不完整')
+            del rows, offsets
+            if sizes[shard]:
+                (tmp / str(shard)).unlink()
+                written += sizes[shard] // 8
+                if progress is not None and written < count:
+                    progress('pack', written, count)
+        directory.write(struct.pack('<Q', written))
     with (tmp / 'directory').open('rb') as f:
         shutil.copyfileobj(f, output)
     if progress is not None:
-        progress('pack', count, count)
+        progress('pack', written, count)
     return bits
+
+
+def _write_records(lines, out, offsets, fold, skip_invalid, progress):
+    """Assign IDs and retain values on the caller thread; batch only normalized keys."""
+    n, pos = 0, _HEADER.size
+    if progress is not None:
+        progress('index', 0, None)
+    for line_no, line in enumerate(lines, 1):
+        if progress is not None and line_no % 1024 == 0:
+            progress('index', n, None)
+        line = line.rstrip('\r\n')
+        if not line:
+            continue
+        try:
+            raw = line.encode()
+        except UnicodeEncodeError:
+            if skip_invalid:
+                continue
+            raise
+        key, sep, _ = line.partition('\t')
+        if not key:
+            raise ValueError(f'第 {line_no} 行的键为空')
+        if n > _ID:
+            raise OverflowError('单个索引最多支持 2**32 条记录')
+        offsets.write(struct.pack('<Q', pos))
+        out.write(_SIZE.pack(len(key.encode()) if sep else len(raw)))
+        out.write(raw)
+        pos += 4 + len(raw)
+        n += 1
+        yield _norm(key, fold)
+    offsets.write(struct.pack('<Q', pos))
 
 
 def build(path: str | Path, lines: Iterable[str], *, max_edits: int = 2,
           width: int = 9, fold: bool = False, replace: bool = False,
           skip_invalid: bool = False,
-          progress: Callable[[str, int, int | None], None] | None = None) -> int:
+          progress: Callable[[str, int, int | None], None] | None = None,
+          backend: str = 'auto', threads: int = 0) -> int:
     """Return indexed row count. Optional callback receives ('index', rows, None)
     and ('pack', postings_written, total_postings). No pre-scan is needed.
     skip_invalid skips Python strings that cannot be encoded as UTF-8.
     For source decoding errors use read_words(..., skip_invalid=True).
+    'auto' prefers the C++ extension; 'cpp' requires it. 'python' is serial.
+    threads=0 selects up to 8 workers. All backends write identical indexes.
     """
     _check_platform()
     if (not isinstance(max_edits, int) or max_edits not in (1, 2) or
@@ -183,74 +321,29 @@ def build(path: str | Path, lines: Iterable[str], *, max_edits: int = 2,
         raise ValueError('max_edits 为 1 或 2，width 为 3 到 64')
     if isinstance(lines, (str, bytes)):
         raise TypeError('请传入键的迭代器或已打开的文本文件')
+    native, workers = _select_backend(backend, threads)
     dest = Path(path)
     if dest.exists() and not replace:
         raise FileExistsError(f'{path} 已存在。确认重建时请指定 --replace')
     with tempfile.TemporaryDirectory(dir=dest.parent, prefix='.fd-') as d:
         tmp = Path(d)
-        shards = [array('Q') for _ in range(_SHARDS)]
-
-        def flush(i, buf):
-            with (tmp / str(i)).open('ab') as part:
-                buf.tofile(part)
-            del buf[:]
-
-        n = total = 0
-        with (tmp / 'index').open('wb') as out, (tmp / 'offsets').open('wb') as offsets:
+        ready = tmp / 'index'
+        with ready.open('wb') as out:
             out.write(bytes(_HEADER.size))
-            pos = _HEADER.size
-            if progress is not None:
-                progress('index', 0, None)
-            for line_no, line in enumerate(lines, 1):
-                if progress is not None and line_no % 1024 == 0:
-                    progress('index', n, None)
-                line = line.rstrip('\r\n')
-                if not line:
-                    continue
-                try:
-                    raw = line.encode()
-                except UnicodeEncodeError:
-                    if skip_invalid:
-                        continue
-                    raise
-                key = line.partition('\t')[0]
-                if not key:
-                    raise ValueError(f'第 {line_no} 行的键为空')
-                if n > _ID:
-                    raise OverflowError('单个索引最多支持 2**32 条记录')
-                offsets.write(struct.pack('<Q', pos))
-                out.write(_SIZE.pack(len(key.encode())))
-                out.write(raw)
-                pos += 4 + len(raw)
-                word = _norm(key, fold)
-                # High 30 bits: hash. Next 2: deletion count (3 = exact).
-                # Low 32 bits: row ID. An exact lookup never walks a fuzzy bucket.
-                codes = {(crc32(s.encode()) & _MASK) | e
-                         for s, e in _deletions(word, width, max_edits)}
-                codes.add((crc32(word.encode()) & _MASK) | 3)
-                for code in codes:
-                    i = code >> (32 - _SHARD_BITS)
-                    buf = shards[i]
-                    buf.append((code << 32) | n)
-                    if len(buf) >= 8192:
-                        flush(i, buf)
-                total += len(codes)
-                n += 1
-            offsets.write(struct.pack('<Q', pos))
-            offsets.close()
-            for i, buf in enumerate(shards):
-                if buf:
-                    flush(i, buf)
+            with (tmp / 'offsets').open('wb') as offsets:
+                words = _write_records(lines, out, offsets, fold, skip_invalid, progress)
+                sizes = _write_shards(tmp, words, width, max_edits, native, workers)
+                n = offsets.tell() // 8 - 1  # exclude the final offset
+            pos = out.tell()
             with (tmp / 'offsets').open('rb') as offsets_in:
                 shutil.copyfileobj(offsets_in, out)
             if progress is not None:
                 progress('index', n, None)
-            bits = _pack_postings(tmp, out, total, progress)
+            bits = _pack_postings(tmp, out, sizes, progress, native, workers)
             size = out.tell()
             out.seek(0)
             out.write(_HEADER.pack(_MAGIC, max_edits, width, int(fold), bits,
-                                   n, pos, total, size))
-        ready = tmp / 'index'
+                                   n, pos, sum(sizes) // 8, size))
         if replace:
             os.replace(ready, dest)
         else:
@@ -525,6 +618,10 @@ def main():
     b.add_argument('index', type=Path)
     b.add_argument('-e', '--encoding', help='词表编码，默认 UTF-8，自动识别 UTF-8/16/32 BOM')
     b.add_argument('-k', '--max-edits', type=int, choices=(1, 2), default=2)
+    b.add_argument('--backend', choices=('auto', 'python', 'cpp'), default='auto',
+                   help='默认优先 C++，模块不可用时回退 Python')
+    b.add_argument('-j', '--threads', type=int, default=0,
+                   help='C++ 建库线程上限，0 自动，1 单线程，最多 64')
     b.add_argument('--width', type=int, default=9, help='生成候选时保留的最多字符数，默认 9')
     b.add_argument('--fold', action='store_true', help='忽略大小写，并做 NFC 规范化')
     b.add_argument('--replace', action='store_true', help='覆盖旧索引')
@@ -543,6 +640,10 @@ def main():
         if args.command == 'build':
             if args.source.resolve() == args.index.resolve():
                 parser.error('词表与索引不能是同一个文件')
+            if not args.quiet:
+                native, jobs = _select_backend(args.backend, args.threads)
+                desc = f'C++（最多 {jobs} 线程）' if native else 'Python（单线程）'
+                print(f'建库引擎  {desc}', file=sys.stderr)
             with _word_stream(args.source, args.encoding, args.skip_invalid) as src:
                 progress = None if args.quiet else _BuildProgress(src)
                 rows = _ValidRows(src, keep_numbers=True) if args.skip_invalid else src
@@ -550,7 +651,7 @@ def main():
                 try:
                     count = build(args.index, rows, max_edits=args.max_edits,
                                   width=args.width, fold=args.fold, replace=args.replace,
-                                  progress=progress)
+                                  progress=progress, backend=args.backend, threads=args.threads)
                     success = True
                 finally:
                     if progress is not None:

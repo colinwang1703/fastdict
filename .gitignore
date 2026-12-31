@@ -10,3 +10,10 @@ __pycache__/
 words.txt
 words.tsv
 *.log
+
+# Local native builds
+*.so
+*.pyd
+*.egg-info/
+build/
+dist/
