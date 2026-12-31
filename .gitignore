@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Local dictionaries, generated search indexes and build files
+*.idx
+.fd-*/
+words.txt
+words.tsv
+*.log
