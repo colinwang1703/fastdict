@@ -109,6 +109,73 @@ class TestFastDict(unittest.TestCase):
                 self.assertIsNone(db.exact("broken"))
                 self.assertIsNotNone(db.exact("ok"))
 
+    def test_preloaded_index_is_an_independent_snapshot(self):
+        with TemporaryDirectory() as tmp:
+            idx = Path(tmp) / "words.idx"
+            build(idx, ["Straße\tfirst", "STRASSE\tsecond", "苯甲酸\tacid"], fold=True)
+            with FastDict(idx) as disk:
+                expected = disk.find("strase", 1)
+            with FastDict(idx, preload=True) as ram:
+                # A file-backed mmap can survive unlink on Unix. Modify a payload
+                # in place first to verify that we really have an independent copy.
+                offset = idx.read_bytes().index(b"first")
+                with idx.open("r+b") as f:
+                    f.seek(offset)
+                    f.write(b"other")
+                idx.unlink()
+                self.assertEqual(ram.exact("strasse").value, "first")
+                self.assertEqual(ram.find("strase", 1), expected)
+                self.assertEqual(ram.find("苯酸", 1)[0].key, "苯甲酸")
+            ram.close()
+
+    def test_preloaded_word_stream(self):
+        with TemporaryDirectory() as tmp:
+            src = Path(tmp) / "words.tsv"
+            src.write_bytes("甲\r\nbad\t\udc00\n乙".encode("utf-16", "surrogatepass"))
+            self.assertEqual(list(read_words(src, preload=True, skip_invalid=True)), ["甲\n", "乙"])
+            src.write_bytes(b"a\n" * 5000 + b"pi\xf1ata\n")
+            with self.assertRaisesRegex(ValueError, "10002"):
+                list(read_words(src, preload=True))
+            rows = read_words(src, "cp1252", preload=True)
+            self.assertEqual(next(rows), "a\n")
+            src.unlink()
+            self.assertEqual(list(rows)[-1], "piñata\n")
+
+    def test_preload_interrupted_and_empty(self):
+        with TemporaryDirectory() as tmp:
+            src, idx = Path(tmp) / "empty.txt", Path(tmp) / "empty.idx"
+            src.write_bytes(b"")
+            build(idx, read_words(src, preload=True))
+            events = []
+            with FastDict(idx, preload=True, progress=lambda *e: events.append(e)) as db:
+                self.assertEqual(db.find("anything"), [])
+            size = idx.stat().st_size
+            self.assertEqual(events[-1], (size, size))
+
+            def interrupt(done, total):
+                raise RuntimeError("cancelled")
+
+            with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                FastDict(idx, preload=True, progress=interrupt)
+            idx.unlink()
+
+    def test_separate_scratch_directory(self):
+        with TemporaryDirectory() as tmp, TemporaryDirectory() as scratch:
+            idx = Path(tmp) / "terms.idx"
+            build(idx, ["old"], temp_dir=scratch)
+
+            def cancel(stage, done, total):
+                if stage == "pack":
+                    self.assertTrue(list(Path(scratch).glob(".fd-*/offsets")))
+                    raise RuntimeError("stop")
+
+            with self.assertRaisesRegex(RuntimeError, "stop"):
+                build(idx, ["new"], temp_dir=scratch, replace=True, progress=cancel)
+            self.assertEqual(list(Path(scratch).iterdir()), [])
+            self.assertEqual(list(Path(tmp).iterdir()), [idx])
+            with FastDict(idx, preload=True) as db:
+                self.assertIsNotNone(db.exact("old"))
+
     def test_rebuild_and_values(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "test.idx"
@@ -136,6 +203,23 @@ class TestCLI(unittest.TestCase):
         proc.stdout = proc.stdout.decode("utf-8")
         proc.stderr = proc.stderr.decode("utf-8")
         return proc
+
+    def test_preload_build_and_query(self):
+        with TemporaryDirectory() as tmp:
+            src, idx = Path(tmp) / "words.tsv", Path(tmp) / "words.idx"
+            src.write_bytes(b"\xef\xbb\xbfchemistry\tone\r\nbad\xff\n" + "苯甲酸\ttwo\n".encode())
+            built = self.cli("build", src, idx, "--preload", "--skip-invalid", "--temp-dir", tmp)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            self.assertIn("跳过 1", built.stdout + built.stderr)
+            reference = Path(tmp) / "reference.idx"
+            build(reference, ["chemistry\tone", "苯甲酸\ttwo"])
+            self.assertEqual(idx.read_bytes(), reference.read_bytes())
+            data = "chemsitry\n苯酸\n".encode()
+            got = self.cli("query", idx, "--preload", "-n", "1", data=data)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertEqual(got.stdout, self.cli("query", idx, "-n", "1", data=data).stdout)
+            self.assertEqual([json.loads(x)["hits"][0]["value"] for x in got.stdout.splitlines()],
+                             ["one", "two"])
 
     def test_progress_and_quiet(self):
         with TemporaryDirectory() as tmp:

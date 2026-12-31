@@ -4,6 +4,7 @@
   python fastdict.py build words.txt words.idx
   python fastdict.py query words.idx chemsitry -k 1
   python fastdict.py query words.idx                     # 逐行输入，复用索引
+  python fastdict.py query words.idx --preload           # 远程索引一次读入内存
 
 每行 key 或 key<TAB>value。默认 UTF-8，其他编码可用 --encoding 指定。
 --skip-invalid 跳过无法解码的整行，并在结束时报告数量。
@@ -26,7 +27,7 @@ import tempfile
 import unicodedata
 from array import array
 from bisect import bisect_left
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from time import monotonic
 from typing import Callable, Iterable, NamedTuple
@@ -79,6 +80,7 @@ _SHARD_BITS = 7
 _SHARDS = 1 << _SHARD_BITS
 _MASK = 0xFFFFFFFC
 _ID = 0xFFFFFFFF
+_COPY_BLOCK = 4 << 20
 
 
 def _check_platform():
@@ -307,13 +309,16 @@ def build(path: str | Path, lines: Iterable[str], *, max_edits: int = 2,
           width: int = 9, fold: bool = False, replace: bool = False,
           skip_invalid: bool = False,
           progress: Callable[[str, int, int | None], None] | None = None,
-          backend: str = 'auto', threads: int = 0) -> int:
+          backend: str = 'auto', threads: int = 0,
+          temp_dir: str | Path | None = None) -> int:
     """Return indexed row count. Optional callback receives ('index', rows, None)
     and ('pack', postings_written, total_postings). No pre-scan is needed.
     skip_invalid skips Python strings that cannot be encoded as UTF-8.
     For source decoding errors use read_words(..., skip_invalid=True).
     'auto' prefers the C++ extension; 'cpp' requires it. 'python' is serial.
     threads=0 selects up to 8 workers. All backends write identical indexes.
+    temp_dir relocates scratch shards. The new index is still staged beside
+    its destination so publishing it never needs a cross-device rename.
     """
     _check_platform()
     if (not isinstance(max_edits, int) or max_edits not in (1, 2) or
@@ -325,10 +330,12 @@ def build(path: str | Path, lines: Iterable[str], *, max_edits: int = 2,
     dest = Path(path)
     if dest.exists() and not replace:
         raise FileExistsError(f'{path} 已存在。确认重建时请指定 --replace')
-    with tempfile.TemporaryDirectory(dir=dest.parent, prefix='.fd-') as d:
-        tmp = Path(d)
-        ready = tmp / 'index'
-        with ready.open('wb') as out:
+    with (tempfile.TemporaryDirectory(dir=dest.parent, prefix='.fd-') as stage,
+          (tempfile.TemporaryDirectory(dir=temp_dir, prefix='.fd-')
+           if temp_dir is not None else nullcontext(stage)) as scratch):
+        tmp = Path(scratch)
+        ready = Path(stage) / 'index'
+        with ready.open('wb', buffering=_COPY_BLOCK if temp_dir is not None else -1) as out:
             out.write(bytes(_HEADER.size))
             with (tmp / 'offsets').open('wb') as offsets:
                 words = _write_records(lines, out, offsets, fold, skip_invalid, progress)
@@ -352,10 +359,29 @@ def build(path: str | Path, lines: Iterable[str], *, max_edits: int = 2,
     return n
 
 
-class FastDict:
-    """Memory-mapped, read-only index. Reuse a single instance for many queries."""
+def _copy_to_memory(source, target, size, progress):
+    """Sequential transfer. target may already contain a validated header."""
+    done = target.tell()
+    if progress:
+        progress(done, size)
+    while done < size:
+        block = source.read(min(_COPY_BLOCK, size - done))
+        if not block:
+            raise OSError('预载时文件提前结束，请检查远程连接和文件大小')
+        target.write(block)
+        done += len(block)
+        if progress:
+            progress(done, size)
+    if source.read(1):
+        raise OSError('预载期间文件大小发生变化，请重试')
+    target.seek(0)
 
-    def __init__(self, path: str | Path):
+
+class FastDict:
+    """Read-only index. preload=True takes an independent in-memory snapshot."""
+
+    def __init__(self, path: str | Path, *, preload: bool = False,
+                 progress: Callable[[int, int], None] | None = None):
         _check_platform()
         with open(path, 'rb') as f:
             h = f.read(_HEADER.size)
@@ -369,7 +395,19 @@ class FastDict:
                     n > 1 << 32 or pos < _HEADER.size or
                     size != os.fstat(f.fileno()).st_size or size != end + ((1 << bits) + 1) * 8):
                 raise ValueError('索引版本不符或文件损坏')
-            self._mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            if preload:
+                # Anonymous memory, with no remaining dependency on the input file.
+                # Reuse the header already read instead of seeking over the network.
+                memory = mmap.mmap(-1, size)
+                try:
+                    memory.write(h)
+                    _copy_to_memory(f, memory, size, progress)
+                except BaseException:
+                    memory.close()
+                    raise
+                self._mm = memory
+            else:
+                self._mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         view = memoryview(self._mm)
         self._offsets = view[pos:start].cast('Q')
         self._rows = view[start:end].cast('Q')
@@ -525,8 +563,14 @@ class _ValidRows:
 
 
 @contextmanager
-def _word_stream(path, encoding, skip_invalid=False):
-    with open(path, 'rb') as raw:
+def _word_stream(path, encoding, skip_invalid=False, preload=False, progress=None):
+    with open(path, 'rb') as file:
+        raw = file
+        if preload:
+            data = io.BytesIO()
+            _copy_to_memory(file, data, os.fstat(file.fileno()).st_size, progress)
+            file.close()
+            raw = io.BufferedReader(data)
         codec = _input_encoding(encoding, raw.peek(4)[:4])
         with io.TextIOWrapper(raw, encoding=codec, errors=_errors(skip_invalid)) as src:
             try:
@@ -537,10 +581,28 @@ def _word_stream(path, encoding, skip_invalid=False):
 
 
 def read_words(path: str | Path, encoding: str | None = None, *,
-               skip_invalid: bool = False) -> Iterable[str]:
-    """Stream decoded rows. Optionally skip whole rows with decoding errors."""
-    with _word_stream(path, encoding, skip_invalid) as src:
+               skip_invalid: bool = False, preload: bool = False) -> Iterable[str]:
+    """Stream rows, optionally reading all source bytes before the first row."""
+    with _word_stream(path, encoding, skip_invalid, preload) as src:
         yield from (_ValidRows(src) if skip_invalid else src)
+
+
+class _PreloadProgress:
+    def __init__(self):
+        self.refresh = 0
+
+    def __call__(self, done, total):
+        now = monotonic()
+        if done < total and now < self.refresh:
+            return
+        tty = sys.stderr.isatty()
+        pct = 100 * done / total if total else 100
+        amount = (f'{done:,} / {total:,} B' if total < 2**20 else
+                  f'{done / 2**20:.1f} / {total / 2**20:.1f} MiB')
+        text = f'预载到内存  {pct:5.1f}%  {amount}'
+        print(('\r' if tty else '') + text, file=sys.stderr, flush=True,
+              end='' if tty and done < total else '\n')
+        self.refresh = now + (0.25 if tty else 5)
 
 
 class _BuildProgress:
@@ -548,7 +610,11 @@ class _BuildProgress:
 
     def __init__(self, source):
         self.raw = source.buffer
-        self.size = os.fstat(self.raw.fileno()).st_size if self.raw.seekable() else 0
+        if isinstance(self.raw.raw, io.BytesIO):
+            with self.raw.raw.getbuffer() as data:
+                self.size = data.nbytes
+        else:
+            self.size = os.fstat(self.raw.fileno()).st_size if self.raw.seekable() else 0
         self.tty = sys.stderr.isatty()
         self.stage = 'index'
         self.started = monotonic()
@@ -625,6 +691,8 @@ def main():
     b.add_argument('--width', type=int, default=9, help='生成候选时保留的最多字符数，默认 9')
     b.add_argument('--fold', action='store_true', help='忽略大小写，并做 NFC 规范化')
     b.add_argument('--replace', action='store_true', help='覆盖旧索引')
+    b.add_argument('--preload', action='store_true', help='先将词表顺序读入内存再建库')
+    b.add_argument('--temp-dir', type=Path, help='临时分片所在目录，可指定本地磁盘')
     b.add_argument('-q', '--quiet', action='store_true', help='隐藏建库进度，保留结果摘要')
     q = subs.add_parser('query', help='输入一个或多个词，省略则从 stdin 逐行读入')
     q.add_argument('index', type=Path)
@@ -632,6 +700,7 @@ def main():
     q.add_argument('-e', '--encoding', help='从标准输入读取查询词时使用的编码')
     q.add_argument('-k', '--max-edits', type=int, choices=(0, 1, 2))
     q.add_argument('-n', '--limit', type=int, default=10)
+    q.add_argument('--preload', action='store_true', help='先将完整索引读入内存，再开始查询')
     for cmd in (b, q):
         cmd.add_argument('--skip-invalid', action='store_true',
                          help='跳过无法解码的整行，结束时报告跳过的行数')
@@ -644,14 +713,19 @@ def main():
                 native, jobs = _select_backend(args.backend, args.threads)
                 desc = f'C++（最多 {jobs} 线程）' if native else 'Python（单线程）'
                 print(f'建库引擎  {desc}', file=sys.stderr)
-            with _word_stream(args.source, args.encoding, args.skip_invalid) as src:
+            if args.preload and args.index.exists() and not args.replace:
+                parser.error(f'{args.index} 已存在。确认重建时请指定 --replace')
+            loader = _PreloadProgress() if args.preload and not args.quiet else None
+            with _word_stream(args.source, args.encoding, args.skip_invalid,
+                              args.preload, loader) as src:
                 progress = None if args.quiet else _BuildProgress(src)
                 rows = _ValidRows(src, keep_numbers=True) if args.skip_invalid else src
                 success = False
                 try:
                     count = build(args.index, rows, max_edits=args.max_edits,
                                   width=args.width, fold=args.fold, replace=args.replace,
-                                  progress=progress, backend=args.backend, threads=args.threads)
+                                  progress=progress, backend=args.backend, threads=args.threads,
+                                  temp_dir=args.temp_dir)
                     success = True
                 finally:
                     if progress is not None:
@@ -669,13 +743,16 @@ def main():
                 words = _query_lines(sys.stdin)
                 if args.skip_invalid:
                     words = _ValidRows(words)
-            with FastDict(args.index) as db:
+            loader = _PreloadProgress() if args.preload else None
+            with FastDict(args.index, preload=args.preload, progress=loader) as db:
                 for word in words:
                     found = db.find(word, args.max_edits, args.limit)
                     print(json.dumps({'query': word, 'hits': [h._asdict() for h in found]},
                                      ensure_ascii=False), flush=True)
             if args.skip_invalid and not args.words:
                 print(f'跳过 {words.skipped:,} 行', file=sys.stderr)
+    except MemoryError:
+        parser.error('可用内存不足，请关闭 --preload 或减少建库线程数')
     except (OSError, ValueError, RuntimeError, OverflowError) as exc:
         parser.error(str(exc))
 

@@ -27,6 +27,39 @@ python fastdict.py query demo.idx -n 5
 
 逐行输入，回车即查。也可以在支持输入重定向的终端使用 `python fastdict.py query demo.idx < queries.txt`。退出时发送 EOF。
 
+## 远程盘与内存预载
+
+如果索引在网络共享盘上，建议用一个进程连续查询。
+
+```sh
+python fastdict.py query words.idx --preload
+```
+
+默认查询通过 `mmap` 按需访问索引。加上 `--preload` 后，程序会顺序读完整个索引，关闭源文件，再从独立的内存副本查询。启动会多花一次完整读取的时间，内存需求约为索引大小加上程序和查询开销。预载后即使远程盘断开也能继续查。远端内容更新后，需要重新打开索引。若只查一个词，通常保留默认方式更合适。
+
+建库时，默认按块缓冲读取词表，逐行解码处理。`build --preload` 会先将原始词表完整读进内存，再解码和建库。若输出也在远程盘上，可用 `--temp-dir` 将反复读写的临时分片放到已有的本地目录，最终索引仍写入指定位置。这两个选项可以独立使用。
+
+```powershell
+python fastdict.py build Z:\words.txt Z:\words.idx --preload --temp-dir "$env:TEMP"
+```
+
+```sh
+python fastdict.py build /mnt/share/words.txt /mnt/share/words.idx --preload --temp-dir /tmp
+```
+
+Python 接口也可分别指定输入词表和查询索引的预载方式。
+
+```python
+from fastdict import FastDict, build, read_words
+import tempfile
+
+build("words.idx", read_words("words.txt", preload=True), temp_dir=tempfile.gettempdir())
+with FastDict("words.idx", preload=True) as db:
+    print(db.find("chemsitry", limit=1))
+```
+
+预载需要可用内存充足，预载期间请避免原地改写文件。命令行将预载进度写入标准错误流。`FastDict(..., preload=True, progress=callback)` 按已读取字节数和总字节数调用 `callback(done, total)`。
+
 ## C++ 多线程建库
 
 在含有 `pyproject.toml` 的项目目录中，使用运行程序的同一个 Python 环境安装。建议在虚拟环境中操作。需要 CPython 的开发头文件和支持 C++17 的编译器。Linux 可用 GCC 或 Clang，macOS 可用 Xcode 命令行工具，Windows 可用 Visual Studio 的 C++ 桌面开发工具。扩展无需 NumPy 或第三方 C++ 库。
