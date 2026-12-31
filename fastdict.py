@@ -25,8 +25,10 @@ import tempfile
 import unicodedata
 from array import array
 from bisect import bisect_left
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterable, NamedTuple
+from time import monotonic
+from typing import Callable, Iterable, NamedTuple
 from zlib import crc32
 
 
@@ -110,8 +112,10 @@ def _deletions(word, width, k):
                     yield one[:j] + one[j + 1:], 2
 
 
-def _pack_postings(tmp, output, count):
+def _pack_postings(tmp, output, count, progress=None):
     """Partition by high hash bits, sorting just one shard at a time."""
+    if progress is not None and count:
+        progress('pack', 0, count)
     np = None
     if count >= 250_000:
         try:
@@ -151,17 +155,24 @@ def _pack_postings(tmp, output, count):
                 base += len(rows)
                 del rows
             part.unlink()
+            if progress is not None and base < count:
+                progress('pack', base, count)
         directory.write(struct.pack('<Q', base))
     if base != count:
         raise OSError('索引写入不完整')
     with (tmp / 'directory').open('rb') as f:
         shutil.copyfileobj(f, output)
+    if progress is not None:
+        progress('pack', count, count)
     return bits
 
 
 def build(path: str | Path, lines: Iterable[str], *, max_edits: int = 2,
-          width: int = 9, fold: bool = False, replace: bool = False) -> int:
-    """Stream UTF-8 keys or TSV rows into a new, persistent index. Return row count."""
+          width: int = 9, fold: bool = False, replace: bool = False,
+          progress: Callable[[str, int, int | None], None] | None = None) -> int:
+    """Return indexed row count. Optional callback receives ('index', rows, None)
+    and ('pack', postings_written, total_postings). No pre-scan is needed.
+    """
     _check_platform()
     if (not isinstance(max_edits, int) or max_edits not in (1, 2) or
             not isinstance(width, int) or not 3 <= width <= 64):
@@ -184,7 +195,11 @@ def build(path: str | Path, lines: Iterable[str], *, max_edits: int = 2,
         with (tmp / 'index').open('wb') as out, (tmp / 'offsets').open('wb') as offsets:
             out.write(bytes(_HEADER.size))
             pos = _HEADER.size
+            if progress is not None:
+                progress('index', 0, None)
             for line_no, line in enumerate(lines, 1):
+                if progress is not None and line_no % 1024 == 0:
+                    progress('index', n, None)
                 line = line.rstrip('\r\n')
                 if not line:
                     continue
@@ -219,7 +234,9 @@ def build(path: str | Path, lines: Iterable[str], *, max_edits: int = 2,
                     flush(i, buf)
             with (tmp / 'offsets').open('rb') as offsets_in:
                 shutil.copyfileobj(offsets_in, out)
-            bits = _pack_postings(tmp, out, total)
+            if progress is not None:
+                progress('index', n, None)
+            bits = _pack_postings(tmp, out, total, progress)
             size = out.tell()
             out.seek(0)
             out.write(_HEADER.pack(_MAGIC, max_edits, width, int(fold), bits,
@@ -370,16 +387,80 @@ def _decode_error(source, exc, end=None):
     )
 
 
-def read_words(path: str | Path, encoding: str | None = None) -> Iterable[str]:
-    """Stream decoded rows for build(). A failed decode never drops a key."""
+@contextmanager
+def _word_stream(path, encoding):
     with open(path, 'rb') as raw:
         codec = _input_encoding(encoding, raw.peek(4)[:4])
         with io.TextIOWrapper(raw, encoding=codec, errors='strict') as src:
             try:
-                yield from src
+                yield src
             except UnicodeDecodeError as exc:
                 # TextIOWrapper reports a position *inside the decoder's chunk*.
                 raise _decode_error(path, exc, raw.tell()) from exc
+
+
+def read_words(path: str | Path, encoding: str | None = None) -> Iterable[str]:
+    """Stream decoded rows for build(). A failed decode never drops a key."""
+    with _word_stream(path, encoding) as src:
+        yield from src
+
+
+class _BuildProgress:
+    """Throttle terminal refreshes and write sparse, line-based logs off-terminal."""
+
+    def __init__(self, source):
+        self.raw = source.buffer
+        self.size = os.fstat(self.raw.fileno()).st_size if self.raw.seekable() else 0
+        self.tty = sys.stderr.isatty()
+        self.stage = 'index'
+        self.started = monotonic()
+        self.refresh = 0
+        self.done = 0
+        self.width = 0
+
+    def _render(self, now, final=False):
+        indexing = self.stage == 'index'
+        label = '[1/2] 生成索引' if indexing else '[2/2] 排序写入'
+        unit = '词条' if indexing else '记录'
+        done = self.done
+        elapsed = now - self.started
+        if final:
+            status = f'100%  {done:,} {unit}  {elapsed:.1f}s'
+        else:
+            # TextIOWrapper reads ahead. Reserve 100% for the real phase boundary.
+            fraction = None
+            if indexing and self.size:
+                fraction = self.raw.tell() / self.size
+            elif not indexing and self.total:
+                fraction = done / self.total
+            status = f'{done:,} {unit}'
+            if fraction is not None:
+                status = f'{min(99.9, 100 * fraction):5.1f}%  ' + status
+            if done and elapsed > 0:
+                status += f'  {done / elapsed:,.0f}/s'
+                if fraction and fraction < 1:
+                    status += f'  预计剩余 {elapsed * (1 - fraction) / fraction:.0f}s'
+        line = f'{label}  {status}'
+        if self.tty:
+            line = '\r' + line.ljust(self.width)
+            self.width = 0 if final else len(line) - 1
+        print(line, file=sys.stderr, flush=True, end='\n' if final or not self.tty else '')
+
+    def __call__(self, stage, done, total):
+        now = monotonic()
+        if stage != self.stage:
+            self._render(now, final=True)
+            self.stage, self.started, self.refresh = stage, now, 0
+        self.done, self.total = done, total
+        if now >= self.refresh and (total is None or done < total):
+            self._render(now)
+            self.refresh = now + (0.25 if self.tty else 5)
+
+    def finish(self, success):
+        if success:
+            self._render(monotonic(), final=True)
+        elif self.tty and self.width:
+            print(file=sys.stderr)
 
 
 def _query_lines(stream):
@@ -402,6 +483,7 @@ def main():
     b.add_argument('--width', type=int, default=9, help='生成候选时保留的最多字符数，默认 9')
     b.add_argument('--fold', action='store_true', help='忽略大小写，并做 NFC 规范化')
     b.add_argument('--replace', action='store_true', help='覆盖旧索引')
+    b.add_argument('-q', '--quiet', action='store_true', help='隐藏建库进度，保留结果摘要')
     q = subs.add_parser('query', help='输入一个或多个词，省略则从 stdin 逐行读入')
     q.add_argument('index', type=Path)
     q.add_argument('words', nargs='*')
@@ -413,9 +495,17 @@ def main():
         if args.command == 'build':
             if args.source.resolve() == args.index.resolve():
                 parser.error('词表与索引不能是同一个文件')
-            count = build(args.index, read_words(args.source, args.encoding),
-                          max_edits=args.max_edits, width=args.width,
-                          fold=args.fold, replace=args.replace)
+            with _word_stream(args.source, args.encoding) as src:
+                progress = None if args.quiet else _BuildProgress(src)
+                success = False
+                try:
+                    count = build(args.index, src, max_edits=args.max_edits,
+                                  width=args.width, fold=args.fold, replace=args.replace,
+                                  progress=progress)
+                    success = True
+                finally:
+                    if progress is not None:
+                        progress.finish(success)
             print(f'{count:,} 条，索引 {args.index.stat().st_size / 2**20:.2f} MiB')
         else:
             if not args.words and (args.encoding or not sys.stdin.isatty()):

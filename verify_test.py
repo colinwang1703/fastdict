@@ -78,6 +78,23 @@ class TestFastDict(unittest.TestCase):
             hits = db.find("strase", max_edits=1)
             self.assertEqual([(h.key, h.distance) for h in hits], [("Straße", 1), ("STRASSE", 1)])
 
+    def test_progress_callback(self):
+        for words in [[], ["chemistry", "苯甲酸", "piñata"]]:
+            with self.subTest(words=words), TemporaryDirectory() as tmp:
+                events = []
+                path = Path(tmp) / "words.idx"
+                build(path, iter(words), progress=lambda *event: events.append(event))
+                self.assertIn(("index", len(words), None), events)
+                self.assertEqual(events[-1][0], "pack")
+                total = events[-1][2]
+                self.assertEqual(events[-1][1], total)
+                if words:
+                    self.assertGreater(total, 0)
+                else:
+                    self.assertEqual(total, 0)
+                for stage in ("index", "pack"):
+                    counts = [done for name, done, _ in events if name == stage]
+                    self.assertEqual(counts, sorted(counts))
 
     def test_rebuild_and_values(self):
         with TemporaryDirectory() as tmp:
@@ -107,6 +124,23 @@ class TestCLI(unittest.TestCase):
         proc.stderr = proc.stderr.decode("utf-8")
         return proc
 
+    def test_progress_and_quiet(self):
+        with TemporaryDirectory() as tmp:
+            src = Path(tmp) / "words.tsv"
+            idx, quiet_idx = Path(tmp) / "words.idx", Path(tmp) / "quiet.idx"
+            src.write_text("chemistry\t化学\n苯甲酸\tbenzoic acid\n", encoding="utf-8")
+            normal = self.cli("build", src, idx)
+            self.assertEqual(normal.returncode, 0, normal.stderr)
+            self.assertIn("1/2", normal.stderr)
+            self.assertIn("2/2", normal.stderr)
+            self.assertRegex(normal.stderr, r"100(?:\.0+)?%")
+            quiet = self.cli("build", src, quiet_idx, "--quiet")
+            self.assertEqual(quiet.returncode, 0, quiet.stderr)
+            self.assertEqual(quiet.stderr, "")
+            self.assertTrue(normal.stdout.strip())
+            self.assertEqual(quiet.stdout, normal.stdout)
+            self.assertEqual(idx.read_bytes(), quiet_idx.read_bytes())
+
     def test_source_encodings(self):
         for codec, key, value in [("cp1252", "piñata", "café €"),
                                   ("gb18030", "苯甲酸", "白色晶体"),
@@ -134,6 +168,8 @@ class TestCLI(unittest.TestCase):
             src.write_bytes(b"word\t" + b"x" * 915 + b"\npi\xf1ata\n")  # 0xf1 at offset 923
             result = self.cli("build", src, idx)
             self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("2/2", result.stderr)
+            self.assertEqual(result.stdout, "")
             self.assertIn("--encoding", result.stderr)
             self.assertIn("923", result.stderr)
             self.assertIn("0xf1", result.stderr)
