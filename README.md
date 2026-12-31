@@ -4,28 +4,59 @@
 
 ## 一分钟试用
 
-进入项目目录后即可运行，标准库就够用。可选安装 NumPy 加速 Python 版排序，或安装 RapidFuzz 加速查询时的距离校验。
+进入项目目录后即可运行。建库与普通查询只需标准库，已有索引可以直接用。运行 `python fastdict.py` 查看命令，运行 `python fastdict.py query --help` 查看查询选项。
 
 ```sh
-python -m pip install numpy rapidfuzz
 python fastdict.py build sample.tsv demo.idx
-python fastdict.py query demo.idx chemsitry 苯酸 -n 1
+python fastdict.py query demo.idx 硫酸铜
+python fastdict.py query demo.idx
 ```
 
-第一条命令可省略。输出逐行给出查询词和结果。
+最后一条命令会让索引保持打开，输入一个词后按回车即可查词。试试 `chemsitry` 或 `苯酸`。结果中的“差 1”指一次插入、删除、替换或相邻字符交换，耗时只计算查询。输入 `/q` 退出。
+
+| 连续查词时输入 | 功能 |
+| --- | --- |
+| `/k 0`、`/k 1`、`/k 2` | 切换精确或模糊查询，受建库上限约束，立即重查上一个词 |
+| `/n 5` | 最多显示 5 条，立即重查上一个词 |
+| `/show 2` | 展开第 2 条，显示完整键和释义 |
+| `//abc` | 按字面查询 `/abc` |
+| `/help`、`/q` | 查看帮助、退出 |
+
+`python fastdict.py info demo.idx` 可查看词条数、文件大小、大小写规则、最大编辑距离和索引宽度。设置环境变量 `NO_COLOR=1` 可关闭颜色。可选安装 NumPy 加速 Python 版排序，或安装 RapidFuzz 加速查询时的距离校验。
+
+## 即时查词
+
+想边输入边看候选词，可以在完整项目目录里安装可选的终端组件。无需重新编译 C++ 扩展。
+
+```sh
+python -m pip install "prompt_toolkit>=3.0.43,<4"
+python fastdict.py live demo.idx --preload
+```
+
+短暂停顿后自动查询。用 **↑ ↓** 选词，**Enter** 展开或收起释义，展开后用方向键滚动。**Ctrl+U** 清空，**Ctrl+C** 退出。试着输入 `chemsitry`，候选词 `chemistry` 中互换了位置的 `is` 会显示下划线。启用 `--fold` 的索引会关闭这项标记，避免大小写折叠造成字符错位。
+
+同一时间只运行一次查找。等待远程盘时可以继续输入，过时的结果会丢弃，随后只查最新的输入。退出时会等正在执行的查找结束。远程索引较大、内存不足时，可用普通 `query` 在按回车时才查。两种模式都支持 `-k`、`-n` 和 `--preload`。
+
+## 脚本与批量查询
+
+在终端中直接查词默认显示排版后的结果。接入管道或重定向时默认沿用原来的 JSON Lines 格式，每个输入词对应一行，`/q` 等也按普通词条查询。`--json` 可以在终端中强制使用该格式，`--text` 可以将可读结果写到文件。
+
+```sh
+python fastdict.py query demo.idx chemsitry 苯酸 -n 1 --json
+```
 
 ```json
 {"query": "chemsitry", "hits": [{"key": "chemistry", "value": "化学", "distance": 1}]}
 {"query": "苯酸", "hits": [{"key": "苯甲酸", "value": "benzoic acid", "distance": 1}]}
 ```
 
-连续查很多词，省去每次启动 Python 的时间。
+在支持输入重定向的终端中可以直接处理一整份词表。
 
 ```sh
-python fastdict.py query demo.idx -n 5
+python fastdict.py query demo.idx -n 5 < queries.txt > results.jsonl
 ```
 
-逐行输入，回车即查。也可以在支持输入重定向的终端使用 `python fastdict.py query demo.idx < queries.txt`。退出时发送 EOF。
+可读模式会转义词条中的控制字符。需要无损读取原始字段时用 JSON。
 
 ## 远程盘与内存预载
 
@@ -70,7 +101,7 @@ python fastdict.py build sample.tsv native.idx --backend cpp --threads 4
 python fastdict.py query native.idx 苯酸 -n 1
 ```
 
-安装后，原有 `build(path, lines)` 和命令行都会自动优先使用扩展。还可直接运行 `fastdict build`。更新 C++ 源码后需重新安装。若要在源码目录内编译，可在装有 setuptools 的环境中执行 `python setup.py build_ext --inplace`。没有编译器时，跳过安装，直接运行 `python fastdict.py` 即可。已建好的索引无需重建。
+安装后，原有 `build(path, lines)` 和命令行都会自动优先使用扩展。还可直接运行 `fastdict build`。需要同时安装即时查词组件时使用 `python -m pip install ".[live]"`。更新 C++ 源码后需重新安装。若要在源码目录内编译，可在装有 setuptools 的环境中执行 `python setup.py build_ext --inplace`。没有编译器时，跳过安装，直接运行 `python fastdict.py` 即可。已建好的索引无需重建。
 
 ```python
 from fastdict import build, read_words
@@ -177,7 +208,7 @@ with FastDict("keys.idx") as db:
 ## 复核与测速
 
 ```sh
-python -m unittest -v verify_test test_native
+python -m unittest -v verify_test test_native test_cli test_live
 python benchmark.py --backend python --build-only --repeat 3
 python benchmark.py --backend cpp -j 1 --build-only --repeat 3
 python benchmark.py --backend cpp -j 4 --build-only --repeat 3

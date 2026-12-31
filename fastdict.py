@@ -3,8 +3,10 @@
 
   python fastdict.py build words.txt words.idx
   python fastdict.py query words.idx chemsitry -k 1
-  python fastdict.py query words.idx                     # 逐行输入，复用索引
+  python fastdict.py query words.idx                     # 连续查词，复用索引
   python fastdict.py query words.idx --preload           # 远程索引一次读入内存
+  python fastdict.py live words.idx                      # 可选的即时搜索
+  python fastdict.py info words.idx                      # 查看索引参数
 
 每行 key 或 key<TAB>value。默认 UTF-8，其他编码可用 --encoding 指定。
 --skip-invalid 跳过无法解码的整行，并在结束时报告数量。
@@ -587,40 +589,217 @@ def read_words(path: str | Path, encoding: str | None = None, *,
         yield from (_ValidRows(src) if skip_invalid else src)
 
 
-class _PreloadProgress:
+def _clean(text):
+    """Show control characters literally. Dictionary content is not terminal markup."""
+    if text.isprintable():
+        return text
+    return ''.join(c if c.isprintable() or c in '\u200c\u200d' else ascii(c)[1:-1]
+                   for c in text)
+
+
+def _cell_width(c):
+    if unicodedata.combining(c) or c in '\u200c\u200d\ufe0f':
+        return 0
+    return 2 if unicodedata.east_asian_width(c) in 'WF' else 1
+
+
+def _cells(text):
+    return sum(map(_cell_width, text))
+
+
+def _clip(text, width):
+    if width < 1:
+        return ''
+    used = cut = 0
+    for i, c in enumerate(text):
+        used += _cell_width(c)
+        if used > width:
+            return text[:cut] + '…'
+        if used < width:
+            cut = i + 1
+    return text
+
+
+def _file_size(size):
+    if size < 1024:
+        return f'{size} B'
+    for unit in ('KiB', 'MiB', 'GiB', 'TiB'):
+        size /= 1024
+        if size < 1024 or unit == 'TiB':
+            return f'{size:.1f} {unit}'
+
+
+def _color_enabled(stream):
+    if not stream.isatty() or 'NO_COLOR' in os.environ or os.environ.get('TERM') == 'dumb':
+        return False
+    if os.name == 'nt':
+        # Windows consoles may require ENABLE_VIRTUAL_TERMINAL_PROCESSING.
+        import ctypes
+        import msvcrt
+        console = ctypes.windll.kernel32
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(stream.fileno()))
+        mode = ctypes.c_ulong()
+        return bool(console.GetConsoleMode(handle, ctypes.byref(mode)) and
+                    console.SetConsoleMode(handle, mode.value | 4))
+    return True
+
+
+class _Console:
+    def __init__(self, stream):
+        self.stream = stream
+        self.tty = stream.isatty()
+        self.color = _color_enabled(stream)
+        self.unicode = (stream.encoding or 'utf-8').lower().startswith('utf')
+        self.prompt = '  › ' if self.unicode else '  > '
+
+    @property
+    def width(self):
+        return min(96, max(1, shutil.get_terminal_size().columns - 1))
+
+    def paint(self, text, code):
+        return f'\033[{code}m{text}\033[0m' if self.color else text
+
+    def title(self, name, detail=''):
+        width = self.width
+        name = _clip(_clean(name), width - 15) if self.tty else _clean(name)
+        gap = width - 15 - _cells(name) - _cells(detail)
+        line = '  ' + self.paint('FastDict', '1;36') + self.paint('  /  ', '90') + self.paint(name, '1')
+        if detail:
+            line += self.paint((' ' * gap if gap >= 2 else '\n  ') + detail, '90')
+        print('\n' + line, file=self.stream)
+        print(self.paint('  ' + '─' * (width - 2), '90'), file=self.stream)
+
+    def fields(self, *items):
+        line = ''
+        for item in items:
+            if line and _cells(line) + _cells(item) + 7 > self.width:
+                print('  ' + line)
+                line = ''
+            line += ('  ·  ' if line else '') + item
+        print('  ' + line)
+
+    def index(self, db, args, *, interactive=False):
+        self.title(args.index.name, '连续查词' if interactive else '索引信息')
+        attrs = [f'{len(db):,} 词条', _file_size(len(db._mm)),
+                 '忽略大小写' if db.fold else '区分大小写']
+        if interactive:
+            attrs.append('已预载' if args.preload else '按需读取')
+        self.fields(*attrs)
+        if not interactive:
+            self.fields(f'最大编辑距离 {db.max_edits}', f'索引宽度 {db.width}')
+        print()
+
+    def results(self, db, args, word, *, interactive=False):
+        start = monotonic()
+        hits = db.find(word, args.max_edits, args.limit)
+        elapsed = (monotonic() - start) * 1000
+        if not interactive:
+            print(self.paint(self.prompt, '36') + self.paint(_clean(word), '1'))
+        if not hits:
+            print(self.paint('    没有匹配的词条', '33'))
+        digits = len(str(len(hits)))
+        width = self.width
+        keys = [_clean(_clip(hit.key, width) if interactive else hit.key) for hit in hits]
+        col = min(max(map(_cells, keys), default=0), max(8, width // 3))
+        clipped = False
+        for i, (key, hit) in enumerate(zip(keys, hits), 1):
+            label = ('精确', '差 1', '差 2')[hit.distance]
+            badge = self.paint(label, ('32', '33', '90')[hit.distance])
+            prefix = self.paint(f'  {i:>{digits}}  ', '90') + badge + '  '
+            remaining = width - digits - 10
+            visible = _clip(key, remaining) if interactive else key
+            clipped |= visible != key or (interactive and len(hit.key) > len(visible))
+            row = prefix + self.paint(visible, '1')
+            if hit.value is not None:
+                separate = self.tty and (_cells(key) > col or remaining - col < 14)
+                if separate:
+                    row += '\n      '
+                    available = width - 6
+                else:
+                    row += ' ' * max(3, col - _cells(key) + 3)
+                    available = remaining - col - 3
+                value = _clip(hit.value, available) if interactive else hit.value
+                clipped |= value != hit.value
+                value = _clean(value) if hit.value else '""'
+                short = _clip(value, available) if interactive else value
+                clipped |= short != value
+                row += short
+            print(row)
+        note = f'{len(hits)} 条  ·  {elapsed:.2f} ms'
+        print(self.paint('  ' + note, '90'))
+        if clipped:
+            print(self.paint('  /show 序号 查看全文', '36'))
+        print(flush=True)
+        return hits
+
+
+class _ProgressLine:
+    """One adaptive progress bar on a terminal, stable log lines everywhere else."""
+
     def __init__(self):
-        self.refresh = 0
+        self.ui = _Console(sys.stderr)
+        self.tty = self.ui.tty
+        self.refresh = self.width = 0
+
+    def draw(self, label, fraction, status, final):
+        pct = '' if fraction is None else f'{min(99.9, 100 * fraction):5.1f}%  '
+        if final:
+            pct = '  100%  '
+        end = '\n'
+        if self.tty:
+            width = self.ui.width
+            label = _clip(label, width - _cells(pct) - 4)
+            if width >= 46:
+                label += ' ' * max(0, 14 - _cells(label))
+            room = width - _cells(label + pct) - 4
+            length = min(24, room - _cells(status) - 2)
+            bar = ''
+            if fraction is not None and length >= 8:
+                filled = length if final else min(length - 1, int(length * fraction))
+                bar = (self.ui.paint('━' * filled, '32' if final else '36') +
+                       self.ui.paint('─' * (length - filled), '90') + '  ')
+                room -= length + 2
+            status = _clip(status, room)
+            used = width - room + _cells(status)
+            line = ('\r  ' + self.ui.paint(label, '1') + '  ' + bar +
+                    self.ui.paint(pct, '32' if final else '36') + status +
+                    ' ' * max(0, min(self.width, width) - used))
+            self.width = 0 if final else used
+            if not final:
+                end = ''
+        else:
+            line = f'{label}  {pct}{status}'
+        print(line, file=sys.stderr, flush=True, end=end)
+
+
+class _PreloadProgress(_ProgressLine):
 
     def __call__(self, done, total):
         now = monotonic()
         if done < total and now < self.refresh:
             return
-        tty = sys.stderr.isatty()
-        pct = 100 * done / total if total else 100
         amount = (f'{done:,} / {total:,} B' if total < 2**20 else
                   f'{done / 2**20:.1f} / {total / 2**20:.1f} MiB')
-        text = f'预载到内存  {pct:5.1f}%  {amount}'
-        print(('\r' if tty else '') + text, file=sys.stderr, flush=True,
-              end='' if tty and done < total else '\n')
-        self.refresh = now + (0.25 if tty else 5)
+        if self.tty and done == total:
+            amount = _file_size(total)
+        self.draw('预载到内存', done / total if total else 1, amount, done == total)
+        self.refresh = now + (0.25 if self.tty else 5)
 
 
-class _BuildProgress:
+class _BuildProgress(_ProgressLine):
     """Throttle terminal refreshes and write sparse, line-based logs off-terminal."""
 
     def __init__(self, source):
+        super().__init__()
         self.raw = source.buffer
         if isinstance(self.raw.raw, io.BytesIO):
             with self.raw.raw.getbuffer() as data:
                 self.size = data.nbytes
         else:
             self.size = os.fstat(self.raw.fileno()).st_size if self.raw.seekable() else 0
-        self.tty = sys.stderr.isatty()
         self.stage = 'index'
         self.started = monotonic()
-        self.refresh = 0
         self.done = 0
-        self.width = 0
 
     def _render(self, now, final=False):
         indexing = self.stage == 'index'
@@ -629,7 +808,8 @@ class _BuildProgress:
         done = self.done
         elapsed = now - self.started
         if final:
-            status = f'100%  {done:,} {unit}  {elapsed:.1f}s'
+            fraction = 1
+            status = f'{done:,} {unit}  {elapsed:.1f}s'
         else:
             # TextIOWrapper reads ahead. Reserve 100% for the real phase boundary.
             fraction = None
@@ -638,17 +818,11 @@ class _BuildProgress:
             elif not indexing and self.total:
                 fraction = done / self.total
             status = f'{done:,} {unit}'
-            if fraction is not None:
-                status = f'{min(99.9, 100 * fraction):5.1f}%  ' + status
             if done and elapsed > 0:
                 status += f'  {done / elapsed:,.0f}/s'
                 if fraction and fraction < 1:
                     status += f'  预计剩余 {elapsed * (1 - fraction) / fraction:.0f}s'
-        line = f'{label}  {status}'
-        if self.tty:
-            line = '\r' + line.ljust(self.width)
-            self.width = 0 if final else len(line) - 1
-        print(line, file=sys.stderr, flush=True, end='\n' if final or not self.tty else '')
+        self.draw(label, fraction, status, final)
 
     def __call__(self, stage, done, total):
         now = monotonic()
@@ -675,15 +849,136 @@ def _query_lines(stream):
         raise _decode_error('标准输入', exc) from exc
 
 
+def _prompt_lines(prompt):
+    try:
+        import readline  # Enable line editing and in-session history where available.
+    except ImportError:
+        pass
+    while True:
+        try:
+            yield input(prompt)
+        except EOFError:
+            print()
+            return
+        except UnicodeDecodeError as exc:
+            raise _decode_error('标准输入', exc) from exc
+
+
+def _interactive(ui, db, args, words):
+    ui.index(db, args, interactive=True)
+    ui.fields(f'容错 {args.max_edits}', f'最多 {args.limit} 条', '/help 帮助', '/q 退出')
+    print()
+    hits, last = [], None
+    for word in words:
+        if not word:
+            continue
+        if word.startswith('//'):
+            word = word[1:]
+        elif word.startswith('/'):
+            command, _, arg = word.partition(' ')
+            if command in ('/q', '/quit') and not arg:
+                break
+            if command in ('/k', '/n'):
+                try:
+                    number = int(arg)
+                except ValueError:
+                    number = -1
+                if command == '/k' and 0 <= number <= db.max_edits:
+                    args.max_edits = number
+                elif command == '/n' and 0 < number <= sys.maxsize:
+                    args.limit = number
+                else:
+                    print(f'  用法  /k 0–{db.max_edits}  或  /n 正整数\n')
+                    continue
+                ui.fields(f'容错 {args.max_edits}', f'最多 {args.limit} 条')
+                if last is not None:
+                    hits = ui.results(db, args, last)
+                continue
+            if command == '/show':
+                try:
+                    rank = int(arg)
+                except ValueError:
+                    rank = 0
+                if not 1 <= rank <= len(hits):
+                    print('  请输入结果序号，例如 /show 1\n' if hits else '  暂无结果，请先查词\n')
+                    continue
+                hit = hits[rank - 1]
+                print('  ' + ui.paint(_clean(hit.key), '1;36'))
+                if hit.value is not None:
+                    print('  ' + (_clean(hit.value) or '""'))
+                print()
+                continue
+            print(f'  /k 0–{db.max_edits}   调整容错，0 表示精确匹配\n'
+                  '  /n 5     最多显示 5 条\n'
+                  '  /show 1  展开第 1 条的完整内容\n'
+                  '  //abc    查询以 / 开头的词 /abc\n'
+                  '  /q       退出\n')
+            continue
+        last = word
+        hits = ui.results(db, args, word, interactive=True)
+
+
+def _query(ui, db, args):
+    manual = ui.tty and sys.stdin.isatty() and not args.json
+    text = args.text or manual
+    words = args.words
+    if not words:
+        if args.encoding or not sys.stdin.isatty():
+            sys.stdin.reconfigure(encoding=_input_encoding(args.encoding),
+                                  errors=_errors(args.skip_invalid))
+        elif args.skip_invalid:
+            sys.stdin.reconfigure(errors=_errors(True))
+        words = _prompt_lines(ui.prompt) if manual else _query_lines(sys.stdin)
+        if args.skip_invalid:
+            words = _ValidRows(words)
+    if manual and not args.words:
+        _interactive(ui, db, args, words)
+    else:
+        for word in words:
+            if text:
+                ui.results(db, args, word)
+            else:
+                found = db.find(word, args.max_edits, args.limit)
+                print(json.dumps({'query': word, 'hits': [h._asdict() for h in found]},
+                                 ensure_ascii=not ui.unicode), flush=True)
+    if args.skip_invalid and not args.words:
+        print(f'跳过 {words.skipped:,} 行', file=sys.stderr)
+
+
+def _welcome(ui):
+    ui.title('大词典查词与拼写纠错')
+    prog = 'python fastdict.py' if sys.argv[0].endswith('.py') else 'fastdict'
+    compact = ui.width < 49
+    for name, args, hint in (
+        ('build', '词表 索引', '从 TXT / TSV 建库'),
+        ('query', '索引 [词 …]', '省略查询词即可连续查词'),
+        ('live', '索引', '即时搜索，方向键选词'),
+        ('info', '索引', '查看词条数与建库参数'),
+    ):
+        usage = '' if compact else args + ' ' * (16 - _cells(args))
+        print('  ' + ui.paint(f'{name:7}', '1;36') + usage + hint)
+    print('\n  ' + ui.paint('快速开始', '1') +
+          (ui.paint('  /  ' + prog + ' …', '90') if compact else ''))
+    for example in ('build sample.tsv demo.idx', 'query demo.idx', 'query --help'):
+        print('  ' + ('' if compact else ui.paint(prog, '90') + ' ') + example)
+    print()
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    subs = parser.add_subparsers(dest='command', required=True)
+    ui = _Console(sys.stdout)
+    if not ui.unicode and hasattr(sys.stdout, 'reconfigure'):
+        # A redirected Windows console can use a legacy code page.
+        sys.stdout.reconfigure(errors='backslashreplace')
+    if sys.argv[1:] in ([], ['-h'], ['--help']):
+        return _welcome(ui)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    subs = parser.add_subparsers(dest='command', required=True, title='命令')
     b = subs.add_parser('build', help='从纯文本或 TSV 建索引')
     b.add_argument('source', type=Path)
     b.add_argument('index', type=Path)
     b.add_argument('-e', '--encoding', help='词表编码，默认 UTF-8，自动识别 UTF-8/16/32 BOM')
-    b.add_argument('-k', '--max-edits', type=int, choices=(1, 2), default=2)
+    b.add_argument('-k', '--max-edits', type=int, choices=(1, 2), default=2,
+                   help='最大编辑距离，默认 2')
     b.add_argument('--backend', choices=('auto', 'python', 'cpp'), default='auto',
                    help='默认优先 C++，模块不可用时回退 Python')
     b.add_argument('-j', '--threads', type=int, default=0,
@@ -694,25 +989,40 @@ def main():
     b.add_argument('--preload', action='store_true', help='先将词表顺序读入内存再建库')
     b.add_argument('--temp-dir', type=Path, help='临时分片所在目录，可指定本地磁盘')
     b.add_argument('-q', '--quiet', action='store_true', help='隐藏建库进度，保留结果摘要')
-    q = subs.add_parser('query', help='输入一个或多个词，省略则从 stdin 逐行读入')
-    q.add_argument('index', type=Path)
-    q.add_argument('words', nargs='*')
+    info = subs.add_parser('info', description='读取索引信息，无需加载全部词条。')
+    info.add_argument('index', type=Path, help='索引文件')
+    q = subs.add_parser('query', description='终端中省略查询词可连续查词。管道和重定向默认输出 JSON Lines。')
+    live = subs.add_parser('live', description='边输入边查词，使用 ↑ ↓ 选择，回车展开。需要 prompt_toolkit。')
+    for cmd in (q, live):
+        cmd.add_argument('index', type=Path, help='索引文件')
+        cmd.add_argument('-k', '--max-edits', type=int, choices=(0, 1, 2),
+                         help='容许的编辑次数，0 为精确匹配，默认使用索引上限')
+        cmd.add_argument('-n', '--limit', type=int, default=10, help='最多返回的条数，默认 10')
+        cmd.add_argument('--preload', action='store_true', help='先将完整索引读入内存，再开始查询')
+    q.add_argument('words', nargs='*', help='一个或多个查询词，省略时从标准输入读取')
     q.add_argument('-e', '--encoding', help='从标准输入读取查询词时使用的编码')
-    q.add_argument('-k', '--max-edits', type=int, choices=(0, 1, 2))
-    q.add_argument('-n', '--limit', type=int, default=10)
-    q.add_argument('--preload', action='store_true', help='先将完整索引读入内存，再开始查询')
+    output = q.add_mutually_exclusive_group()
+    output.add_argument('--json', action='store_true', help='逐行输出 JSON，关闭交互命令')
+    output.add_argument('--text', action='store_true', help='使用适合阅读的排版，包括重定向输出')
     for cmd in (b, q):
         cmd.add_argument('--skip-invalid', action='store_true',
                          help='跳过无法解码的整行，结束时报告跳过的行数')
     args = parser.parse_args()
     try:
-        if args.command == 'build':
+        if args.command == 'info':
+            with FastDict(args.index) as db:
+                ui.index(db, args)
+        elif args.command == 'build':
             if args.source.resolve() == args.index.resolve():
                 parser.error('词表与索引不能是同一个文件')
             if not args.quiet:
                 native, jobs = _select_backend(args.backend, args.threads)
                 desc = f'C++（最多 {jobs} 线程）' if native else 'Python（单线程）'
-                print(f'建库引擎  {desc}', file=sys.stderr)
+                err = _Console(sys.stderr)
+                if err.tty:
+                    err.title(args.index.name, desc)
+                else:
+                    print(f'建库引擎  {desc}', file=sys.stderr)
             if args.preload and args.index.exists() and not args.replace:
                 parser.error(f'{args.index} 已存在。确认重建时请指定 --replace')
             loader = _PreloadProgress() if args.preload and not args.quiet else None
@@ -731,30 +1041,40 @@ def main():
                     if progress is not None:
                         progress.finish(success)
             skipped = f'，跳过 {rows.skipped:,} 行' if args.skip_invalid else ''
-            print(f'{count:,} 条，索引 {args.index.stat().st_size / 2**20:.2f} MiB{skipped}')
+            size = args.index.stat().st_size
+            if ui.tty and not args.quiet:
+                print(ui.paint('  完成  ', '1;32') + f'{count:,} 词条  ·  {_file_size(size)}{skipped}\n')
+            else:
+                print(f'{count:,} 条，索引 {size / 2**20:.2f} MiB{skipped}')
         else:
-            words = args.words
-            if not words:
-                if args.encoding or not sys.stdin.isatty():
-                    sys.stdin.reconfigure(encoding=_input_encoding(args.encoding),
-                                          errors=_errors(args.skip_invalid))
-                elif args.skip_invalid:
-                    sys.stdin.reconfigure(errors=_errors(True))
-                words = _query_lines(sys.stdin)
-                if args.skip_invalid:
-                    words = _ValidRows(words)
+            if args.limit <= 0:
+                parser.error('-n 必须是正整数')
+            if args.command == 'live':
+                if not (ui.tty and sys.stdin.isatty()):
+                    parser.error('live 需要交互式终端，批量查询请用 query')
+                try:
+                    from fastdict_live import run
+                except ImportError as exc:
+                    if exc.name == 'fastdict_live':
+                        parser.error('live 需要项目中的 fastdict_live.py，单文件版请使用 query')
+                    parser.error('请先运行 python -m pip install prompt_toolkit 再使用 live')
             loader = _PreloadProgress() if args.preload else None
             with FastDict(args.index, preload=args.preload, progress=loader) as db:
-                for word in words:
-                    found = db.find(word, args.max_edits, args.limit)
-                    print(json.dumps({'query': word, 'hits': [h._asdict() for h in found]},
-                                     ensure_ascii=False), flush=True)
-            if args.skip_invalid and not args.words:
-                print(f'跳过 {words.skipped:,} 行', file=sys.stderr)
+                if args.max_edits is None:
+                    args.max_edits = db.max_edits
+                elif args.max_edits > db.max_edits:
+                    parser.error(f'这个索引最多允许 {db.max_edits} 处编辑，请减小 -k')
+                if args.command == 'live':
+                    run(db, args, color=ui.color, clean=_clean)
+                else:
+                    _query(ui, db, args)
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+        raise SystemExit(130) from None
     except MemoryError:
         parser.error('可用内存不足，请关闭 --preload 或减少建库线程数')
     except (OSError, ValueError, RuntimeError, OverflowError) as exc:
-        parser.error(str(exc))
+        parser.error(_clean(str(exc)))
 
 
 if __name__ == '__main__':

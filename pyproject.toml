@@ -9,8 +9,11 @@ description = "Memory-mapped exact and typo-tolerant Unicode dictionary lookup"
 readme = "README.md"
 requires-python = ">=3.10"
 
+[project.optional-dependencies]
+live = ["prompt_toolkit>=3.0.43,<4"]
+
 [project.scripts]
 fastdict = "fastdict:main"
 
 [tool.setuptools]
-py-modules = ["fastdict"]
+py-modules = ["fastdict", "fastdict_live"]
